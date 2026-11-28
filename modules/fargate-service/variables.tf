@@ -66,6 +66,25 @@ variable "image_tag" {
   default     = "latest"
 }
 
+variable "image_tag_mutability" {
+  type        = string
+  description = <<-EOT
+    The created ECR repo's tag mutability: "MUTABLE" or "IMMUTABLE".
+
+    IMMUTABLE makes ECR refuse a push that would move an existing tag, so a
+    consumer that names one image per tag (a commit sha, say) gets "one tag, one
+    image" from ECR itself rather than from every publisher's care. MUTABLE (the
+    default) keeps the historical behaviour; a consumer that re-pushes a fixed
+    tag such as "latest" needs it.
+  EOT
+  default     = "MUTABLE"
+
+  validation {
+    condition     = contains(["MUTABLE", "IMMUTABLE"], var.image_tag_mutability)
+    error_message = "image_tag_mutability must be \"MUTABLE\" or \"IMMUTABLE\"."
+  }
+}
+
 variable "image_digest" {
   type        = string
   description = <<-EOT

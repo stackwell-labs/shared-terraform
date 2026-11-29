@@ -25,6 +25,10 @@
 
 version = 1
 
+# Other repos' CI jobs pin or clone this repo, so amber-ci may grant them
+# read on it (amber-ci#225, #227). Set only on a repo meant to be shared.
+readable_by_other_repos = true
+
 [job.validate]
 image = "docker.io/hashicorp/terraform:1.10.5@sha256:679ac5e095bf550bc726742cd12efa6050f0913080df479fdabfeb202953af28"
 run = [

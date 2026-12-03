@@ -10,9 +10,18 @@ variable "aws_region" {
 }
 
 variable "extra_policy_statements" {
-  description = "Additional IAM policy statements merged into the role's inline policy (e.g. DynamoDB, S3, KMS access). Each element is a statement object as it would appear in an IAM policy document's Statement array."
-  type        = list(any)
-  default     = []
+  description = "Additional IAM policy statements merged into the role's inline policy (e.g. DynamoDB, S3, KMS access). Each element is a statement object as it would appear in an IAM policy document's Statement array. Statements may differ in shape (one with a Condition beside one without, a list Resource beside a string one)."
+  # `any`, not list(any): list(any) makes every element one object type, so a
+  # statement with a Condition could not sit beside one without
+  # (shared-terraform#28). The statements are only jsonencode'd, which takes a
+  # tuple as is. The validation keeps what the list type used to promise.
+  type    = any
+  default = []
+
+  validation {
+    condition     = try(alltrue([for s in concat(var.extra_policy_statements, []) : can(keys(s))]), false)
+    error_message = "extra_policy_statements must be a list of statement objects."
+  }
 }
 
 variable "tags" {

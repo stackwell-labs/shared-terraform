@@ -38,9 +38,11 @@ variable "role_arn" {
 }
 
 variable "extra_policy_statements" {
-  description = "Additional IAM policy statements merged into the Lambda execution role's inline policy (e.g. DynamoDB, S3, KMS access). Each element is a statement object as it would appear in an IAM policy document's Statement array. Only with role_arn = null; with role_arn they belong on that role."
-  type        = list(any)
-  default     = []
+  description = "Additional IAM policy statements merged into the Lambda execution role's inline policy (e.g. DynamoDB, S3, KMS access). Each element is a statement object as it would appear in an IAM policy document's Statement array. Only with role_arn = null; with role_arn they belong on that role. Statements may differ in shape (one with a Condition beside one without, a list Resource beside a string one)."
+  # `any`, not list(any), so statements of different shapes can sit together
+  # (shared-terraform#28). lambda-execution-role validates them.
+  type    = any
+  default = []
 }
 
 variable "config_secret" {

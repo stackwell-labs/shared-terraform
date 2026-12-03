@@ -44,6 +44,13 @@ module "service" {
 }
 ```
 
+`extra_policy_statements` is typed `any`, not `list(any)` (v0.23.0,
+shared-terraform#28), so its statements may differ in shape: one with a
+`Condition` beside one without, a list `Resource` beside a string one.
+`list(any)` refused that ("all list elements must have the same type").
+It must still be a list of statement objects; `lambda-execution-role`
+checks that at plan.
+
 Its AWS provider constraint is `>= 5.0, < 7.0` (v0.20.0, shared-terraform#22),
 as is `lambda-execution-role`'s, so a root can move to provider 6.x; before
 v0.20.0 both pinned `~> 5.0`.

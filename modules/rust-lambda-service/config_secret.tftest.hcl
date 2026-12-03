@@ -109,6 +109,48 @@ run "plane_creates_the_derived_secret" {
   }
 }
 
+# Caller statements of different shapes (shared-terraform#28) pass through to
+# the role beside the config secret's read statement: a Condition on one and
+# not the other, a list Resource beside a string one.
+run "extra_statements_of_different_shapes_beside_the_read_statement" {
+  command = apply
+
+  variables {
+    config_secret = { env_var = "DRIVE_CONFIG_SECRET", plane = "live" }
+    extra_policy_statements = [
+      {
+        Action    = ["dynamodb:GetItem"]
+        Effect    = "Allow"
+        Resource  = "arn:aws:dynamodb:us-east-1:123456789012:table/t"
+        Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["u#*"] } }
+      },
+      {
+        Action   = "dynamodb:Query"
+        Effect   = "Allow"
+        Resource = ["arn:aws:dynamodb:us-east-1:123456789012:table/t/index/i"]
+      },
+    ]
+  }
+
+  assert {
+    condition = slice(jsondecode(module.execution_role[0].policy_json).Statement, 2, 5) == [
+      {
+        Action    = ["dynamodb:GetItem"]
+        Effect    = "Allow"
+        Resource  = "arn:aws:dynamodb:us-east-1:123456789012:table/t"
+        Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["u#*"] } }
+      },
+      {
+        Action   = "dynamodb:Query"
+        Effect   = "Allow"
+        Resource = ["arn:aws:dynamodb:us-east-1:123456789012:table/t/index/i"]
+      },
+      output.config_secret_read_statement,
+    ]
+    error_message = "the role's policy is the log grants, the caller's statements as given, then the read statement"
+  }
+}
+
 run "test_plane" {
   command = plan
 

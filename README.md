@@ -528,10 +528,11 @@ smoke = "web/infra/aws/deploy-web.sh" # may publish, then check (below)
   ```toml
   [job.deploy]
   image = "629978404747.dkr.ecr.us-east-1.amazonaws.com/amber-ci-deploy-lambda@sha256:…"
-  amber_git_read = ["shared-terraform"]
+  amber_git_read = ["shared-terraform", "<repo>"]
   run = [
     "git clone -q https://amber-git.stackwell.tech/shared-terraform.git /tmp/shared-terraform",
-    "DEPLOY_LAMBDA_SHARED_TERRAFORM=/tmp/shared-terraform python3 -I /tmp/shared-terraform/scripts/deploy-lambda live --amber-ci",
+    "git clone -q https://amber-git.stackwell.tech/<repo>.git /tmp/<repo> && git -C /tmp/<repo> checkout -q --detach \"$AMBER_CI_SHA\"",
+    "cd /tmp/<repo> && DEPLOY_LAMBDA_SHARED_TERRAFORM=/tmp/shared-terraform python3 -I /tmp/shared-terraform/scripts/deploy-lambda live --amber-ci",
   ]
   deploy = { role = "arn:aws:iam::<account>:role/amber-ci-deploy", region = "us-east-1" }
   ```
@@ -544,10 +545,12 @@ smoke = "web/infra/aws/deploy-web.sh" # may publish, then check (below)
   token amber-ci mints for main's deploy job. And the plan guard also
   refuses a plan that changes any `aws_iam_*` resource, naming each, since
   that role holds no IAM write: apply those from the box as an admin, then
-  deploy again. It refuses `--break-glass` with it. The job above is the
-  intended shape, not yet run live: shriek#123 is the first (whether a
-  deploy job's `amber_git_read` reaches `git clone` and terraform's module
-  fetches is checked there). The flag needs an
+  deploy again. It refuses `--break-glass` with it. A job's `/work` has no
+  `.git`, and the engine deploys a git checkout, so the job clones its own
+  repo through the runner's mirror (`amber_git_read`) and checks out
+  `$AMBER_CI_SHA`; the same mirror of shared-terraform serves the hand-off
+  and the root's `git::` module sources. shriek's `.amber/ci.toml` is the
+  first (shriek#123). The flag needs an
   `engine` pin at or after the commit that added it.
 - **Hooks** are executable files, relative to the repo root, run from it with
   `AWS_PROFILE` (on the box), `DEPLOY_TARGET`, `DEPLOY_COMMIT`, `DEPLOY_INFRA` (the root's

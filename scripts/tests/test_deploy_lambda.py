@@ -143,7 +143,12 @@ class Fixture:
 
 
 def change(address, *actions):
-    return {"address": address, "change": {"actions": list(actions)}}
+    # As terraform's plan JSON: the type is the address's last part but one,
+    # and a data source's address holds a `data.` part.
+    parts = address.split(".")
+    return {"address": address, "type": parts[-2],
+            "mode": "data" if "data" in parts[:-2] else "managed",
+            "change": {"actions": list(actions)}}
 
 
 class DeployLambdaTest(unittest.TestCase):
@@ -567,6 +572,108 @@ class DeployLambdaTest(unittest.TestCase):
 
 
 SECRET = "s3cret-value-never-logged"
+
+
+ROLE = f"arn:aws:iam::{ACCOUNT}:role/amber-ci-deploy"
+
+
+class AmberCiTest(unittest.TestCase):
+    """--amber-ci: a step of an amber-ci deploy job (shared-terraform#30)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="deploy-lambda-test-"))
+        self.f = Fixture(self.tmp)
+        # What amber-ci sets in the job (amber-ci#324).
+        self.job_env = {"AWS_ROLE_ARN": ROLE,
+                        "AWS_WEB_IDENTITY_TOKEN_FILE": "/run/amber-ci/aws-web-identity-token",
+                        "AWS_REGION": "us-east-1"}
+        self.f.scenario["log_env"] = list(self.job_env)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def run_job(self, args=(), **env):
+        return self.f.run(args=["--amber-ci", *args], **dict(self.job_env, **env))
+
+    def assertRefused(self, out, needle):
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("refusing", out.stderr)
+        self.assertIn(needle, out.stderr)
+
+    def test_deploys_with_the_jobs_web_identity_and_no_profile(self):
+        self.f.scenario["changes"] = [change("aws_lambda_function.svc", "update")]
+        # A stale profile in the job's env must not override its web identity.
+        out = self.run_job(AWS_PROFILE="svc")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"{self.f.sha} is live on live", out.stdout)
+        self.assertTrue(self.f.applied())
+        aws_calls = [c for c in self.f.calls() if c["tool"] != "cargo"]
+        self.assertEqual({c["profile"] for c in aws_calls}, {None})
+        self.assertEqual({c["env"]["AWS_ROLE_ARN"] for c in aws_calls}, {ROLE})
+        self.assertNotIn("AWS_PROFILE=", (self.f.stub / "smoke-env").read_text())
+
+    def test_deploys_a_checkout_with_no_origin_main(self):
+        # A job's checkout is the commit amber-ci planned on main; it need not
+        # have an origin at all.
+        git(self.f.repo, "remote", "remove", "origin")
+        out = self.run_job()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"amber-ci: not checking that {self.f.sha} is on origin/main", out.stdout)
+
+    def test_refuses_without_the_jobs_token(self):
+        for var in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE"):
+            with self.subTest(var=var):
+                self.assertRefused(self.run_job(**{var: ""}), f"--amber-ci: {var} is not set")
+                self.assertEqual(self.f.calls(), [])
+
+    def test_refuses_wrong_account_naming_the_role(self):
+        self.f.scenario["account"] = "999999999999"
+        self.assertRefused(self.run_job(), f"role {ROLE} is account 999999999999, not {ACCOUNT}")
+        self.assertEqual(self.f.calls("cargo") + self.f.calls("terraform"), [])
+
+    def test_keeps_the_clean_tree_check(self):
+        self.f.write("stray.txt", "x")
+        self.assertRefused(self.run_job(), "uncommitted or untracked")
+
+    def test_keeps_the_plan_guard(self):
+        self.f.scenario["changes"] = [change("aws_dynamodb_table.data", "delete")]
+        self.assertRefused(self.run_job(), "aws_dynamodb_table.data (delete)")
+        self.assertFalse(self.f.applied())
+
+    def test_refuses_a_plan_that_changes_iam(self):
+        self.f.scenario["changes"] = [
+            change("aws_lambda_function.svc", "update"),
+            change("module.svc.aws_iam_role_policy.extra[0]", "update"),
+            change("aws_iam_role.new", "create"),
+        ]
+        out = self.run_job()
+        self.assertRefused(out, "apply these from the box as an admin")
+        self.assertIn("module.svc.aws_iam_role_policy.extra[0] (update)", out.stderr)
+        self.assertIn("aws_iam_role.new (create)", out.stderr)
+        self.assertNotIn("aws_lambda_function.svc", out.stderr)
+        self.assertFalse(self.f.applied())
+
+    def test_unchanged_iam_and_policy_documents_pass(self):
+        self.f.scenario["changes"] = [
+            change("aws_iam_role.svc", "no-op"),
+            change("data.aws_iam_policy_document.svc", "read"),
+            change("module.svc.data.aws_iam_policy_document.x", "read"),
+        ]
+        out = self.run_job()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertTrue(self.f.applied())
+
+    def test_a_box_deploy_still_applies_iam(self):
+        self.f.scenario["changes"] = [change("aws_iam_role_policy.svc", "update")]
+        out = self.f.run()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertTrue(self.f.applied())
+
+    def test_not_with_break_glass(self):
+        out = self.run_job(args=["--break-glass"])
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("--amber-ci and --break-glass don't go together", out.stderr)
+        self.assertEqual(self.f.calls(), [])
 
 
 class TerraformOnlyTest(unittest.TestCase):
@@ -1003,7 +1110,7 @@ class PinTest(unittest.TestCase):
         # `<(git show ...)`, can't deploy; only the pinned commit's copy can.
         launcher = self.tmp / "launcher.py"
         source = ENGINE.read_text()
-        head = "def deploy(repo, target, t, allow_delete, break_glass):\n"
+        head = "def deploy(repo, target, t, allow_delete, break_glass, amber_ci):\n"
         self.assertIn(head, source)
         launcher.write_text(source.replace(
             head, head + "    raise Refusal('the invoked copy deployed')\n"))
@@ -1046,6 +1153,15 @@ class PinTest(unittest.TestCase):
         out = f.run(engine=ENGINE, args=["--break-glass"])
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn("pinned engine ran ['live', '--break-glass']", out.stdout)
+
+    def test_hands_off_amber_ci(self):
+        (self.st / "scripts/deploy-lambda").write_text(
+            "import sys\nprint('pinned engine ran', sys.argv[1:])\n")
+        pinned = commit_all(self.st)
+        f = self.fixture(pinned)
+        out = f.run(engine=ENGINE, args=["--amber-ci"])
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("pinned engine ran ['live', '--amber-ci']", out.stdout)
 
     def test_refuses_pin_not_on_main(self):
         git(self.st, "commit", "-q", "--allow-empty", "-m", "unlanded")

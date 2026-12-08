@@ -193,6 +193,46 @@ Inputs `app_name`, `aws_region`, `extra_policy_statements`, `tags`.
 
 Outputs: `role_arn`, `role_name`, `policy_json`.
 
+### `amber-ci-deploy-role`
+
+The role a repo's amber-ci deploy job assumes (amber-ci ADR 0006; amber-ci
+`docs/design.md` §6 "Deploy jobs"; decided on amber-ci#73). One per deploying
+account, applied by an admin from the box: the role holds no IAM write, so it
+can't apply itself.
+
+```hcl
+module "amber_ci_deploy" {
+  source = "git::https://amber-git.stackwell.tech/shared-terraform.git//modules/amber-ci-deploy-role?ref=v0.24.0"
+
+  repo             = "shriek"   # the amber-git repo; job defaults to "deploy"
+  allowed_services = ["lambda", "logs", "events", "s3", "secretsmanager"]
+  pass_role_arns   = [module.service.role_arn]
+}
+```
+
+- **Trust:** amber-ci's issuer `https://amber-ci.stackwell.tech` only, `aud`
+  `sts.amazonaws.com`, and exactly one `sub`,
+  `repo:<repo>:ref:refs/heads/main:job:<job>` (`StringEquals`). The module
+  creates the account's OIDC provider; a second role in the same account
+  passes the first one's ARN as `oidc_provider_arn`.
+- **Allow:** each of `allowed_services` whole (`<prefix>:*` on `*`): the
+  account is the service's boundary. `iam`, `sts` and `organizations` are
+  refused. Plus IAM `Get*`/`List*` for terraform's refresh, and
+  `iam:PassRole` on `pass_role_arns` only.
+- **Deny (always attached, D5):** every IAM write, `sts:AssumeRole`, and
+  deleting tables, backups, buckets, object versions, RDS data, KMS keys
+  (and creating keys or grants), log groups and streams, CloudTrail trails,
+  secrets without recovery, hosted zones and domains. A stack with its own
+  irreversible surface adds its own deny beside it.
+
+So any IAM change the stack makes (an execution role's grant) is an admin
+apply from the box before the deploy that needs it; a deploy whose plan
+changes IAM fails. AWS provider `>= 5.81` (the provider's thumbprint is
+optional there; STS checks amber-ci's JWKS).
+
+Outputs: `role_arn` (the job's `deploy = { role }`), `role_name`,
+`oidc_provider_arn`, `trust_subject`.
+
 ### `github-oidc-deploy-role`
 
 The GitHub Actions OIDC provider + a scoped deploy role assumable only by one

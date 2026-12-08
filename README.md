@@ -521,8 +521,36 @@ smoke = "web/infra/aws/deploy-web.sh" # may publish, then check (below)
   `docs/break-glass.md`, §2). The flag needs an `engine` pin at or after the
   commit that added it; letting the wrapper through needs one at or after
   shared-terraform#24's.
+- **`--amber-ci`** (shared-terraform#30) runs the engine as a step of an
+  amber-ci deploy job (amber-ci ADR 0006; amber-ci `docs/onboarding.md`,
+  "Deploy jobs"), on amber-ci's `amber-ci-deploy-lambda` image:
+
+  ```toml
+  [job.deploy]
+  image = "629978404747.dkr.ecr.us-east-1.amazonaws.com/amber-ci-deploy-lambda@sha256:…"
+  amber_git_read = ["shared-terraform"]
+  run = [
+    "git clone -q https://amber-git.stackwell.tech/shared-terraform.git /tmp/shared-terraform",
+    "DEPLOY_LAMBDA_SHARED_TERRAFORM=/tmp/shared-terraform python3 -I /tmp/shared-terraform/scripts/deploy-lambda live --amber-ci",
+  ]
+  deploy = { role = "arn:aws:iam::<account>:role/amber-ci-deploy", region = "us-east-1" }
+  ```
+
+  The credentials are then the job's: amber-ci writes its token and sets
+  `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`, and the engine refuses
+  if either is missing. It drops any `AWS_PROFILE` rather than set the
+  target's, and still checks the account. It skips the origin/main check,
+  since the role's trust (`modules/amber-ci-deploy-role`) admits only the
+  token amber-ci mints for main's deploy job. And the plan guard also
+  refuses a plan that changes any `aws_iam_*` resource, naming each, since
+  that role holds no IAM write: apply those from the box as an admin, then
+  deploy again. It refuses `--break-glass` with it. The job above is the
+  intended shape, not yet run live: shriek#123 is the first (whether a
+  deploy job's `amber_git_read` reaches `git clone` and terraform's module
+  fetches is checked there). The flag needs an
+  `engine` pin at or after the commit that added it.
 - **Hooks** are executable files, relative to the repo root, run from it with
-  `AWS_PROFILE`, `DEPLOY_TARGET`, `DEPLOY_COMMIT`, `DEPLOY_INFRA` (the root's
+  `AWS_PROFILE` (on the box), `DEPLOY_TARGET`, `DEPLOY_COMMIT`, `DEPLOY_INFRA` (the root's
   absolute path, for `terraform -chdir="$DEPLOY_INFRA" output`) and
   `DEPLOY_REGION`. A missing or non-executable one refuses before anything
   touches AWS.

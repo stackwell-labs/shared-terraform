@@ -39,6 +39,18 @@ Run it from anywhere inside the service repo:
     origin/main:scripts/deploy-lambda) <target> [--allow-delete <address>]...
     [--break-glass]
 
+In an amber-ci deploy job (a `[job.<name>]` with a `deploy` table, amber-ci
+ADR 0006), add --amber-ci (shared-terraform#30). Then the credentials are the
+job's own: amber-ci writes its token and sets AWS_WEB_IDENTITY_TOKEN_FILE and
+AWS_ROLE_ARN, so the target's `profile` is not used; step 1 still checks the
+account. Step 2 skips the origin/main half: the role's trust
+(modules/amber-ci-deploy-role) admits only the token amber-ci mints for main's
+deploy job, so no other commit's job can assume it. And the plan guard also
+refuses any change to an aws_iam_* resource, since that role holds no IAM
+write: apply it from the box as an admin first. Point
+DEPLOY_LAMBDA_SHARED_TERRAFORM at a clone of shared-terraform from amber-git,
+for the hand-off to the pinned engine.
+
 The manifest pins the engine: `engine` is a shared-terraform commit on
 origin/main. Whatever copy is invoked hands off to the pinned commit's copy,
 read from the shared-terraform clone's git objects (never its working tree,
@@ -115,6 +127,9 @@ KEEP_VERSIONS = 5
 # DetailType (the target's `probe`), with this source.
 PROBES_BUS = "arn:aws:events:us-east-1:774098479672:event-bus/probes-deploys"
 PROBES_SOURCE = "stackwell.deploy"
+# What amber-ci sets in a deploy job (amber-ci#324): the token's file and the
+# role the job's `deploy` table names.
+AMBER_CI_ENV = ("AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN")
 
 
 class Refusal(Exception):
@@ -325,11 +340,11 @@ def plan_env(repo, hook, env):
 # --- the steps ------------------------------------------------------------
 
 
-def check_account(t, env):
+def check_account(t, env, who):
     caller = run(["aws", "sts", "get-caller-identity", "--query", "Account",
                   "--output", "text"], env=env, capture=True).strip()
     if caller != t["account"]:
-        raise Refusal(f"profile {t['profile']} is account {caller}, not {t['account']}")
+        raise Refusal(f"{who} is account {caller}, not {t['account']}")
 
 
 def check_clean(repo, what="the checkout"):
@@ -337,9 +352,13 @@ def check_clean(repo, what="the checkout"):
         raise Refusal(f"{what} has uncommitted or untracked changes")
 
 
-def check_tree(repo, break_glass):
+def check_tree(repo, break_glass, amber_ci):
     check_clean(repo)
     sha = run(["git", "rev-parse", "HEAD"], cwd=repo, capture=True).strip()
+    if amber_ci:
+        say(f"amber-ci: not checking that {sha} is on origin/main: the role's "
+            "trust admits only the token amber-ci mints for main's deploy job")
+        return sha
     if break_glass:
         # No fetch either: during an amber-git or ChirpAuth outage it fails.
         say(f"BREAK-GLASS: not checking that {sha} is on origin/main. Land it on "
@@ -458,8 +477,18 @@ def refused_changes(plan, allow_replace, allow_delete):
     return refused
 
 
+def iam_changes(plan):
+    """Each managed aws_iam_* resource the plan changes: an amber-ci deploy
+    role may not write IAM (modules/amber-ci-deploy-role), so such a plan
+    would fail part-way through its apply."""
+    return [f"{rc['address']} ({'+'.join(rc['change']['actions'])})"
+            for rc in plan.get("resource_changes") or []
+            if rc.get("mode") == "managed" and rc.get("type", "").startswith("aws_iam_")
+            and rc["change"]["actions"] not in (["no-op"], ["read"])]
+
+
 def plan_and_apply(repo, infra, t, zips, sha, tf_env, check, check_env, work,
-                   allow_delete):
+                   allow_delete, amber_ci):
     """tf_env is the deploy's env plus plan_env's variables: only terraform sees it."""
     tf = ["terraform", f"-chdir={infra}"]
     run(tf + ["init", "-input=false", "-backend-config=backend.hcl"], env=tf_env)
@@ -471,9 +500,15 @@ def plan_and_apply(repo, infra, t, zips, sha, tf_env, check, check_env, work,
         cmd.append(f"-var={b['zip_var']}={zips[bin_name]}")
     run(cmd, env=tf_env)
     plan_json = run(tf + ["show", "-json", plan_file], env=tf_env, capture=True)
-    refused = refused_changes(json.loads(plan_json), t["allow_replace"], allow_delete)
+    plan = json.loads(plan_json)
+    refused = refused_changes(plan, t["allow_replace"], allow_delete)
     if refused:
         raise Refusal("the plan guard refuses; not applying:\n  " + "\n  ".join(refused))
+    iam = iam_changes(plan) if amber_ci else []
+    if iam:
+        raise Refusal("the plan changes IAM, which an amber-ci deploy role may not; "
+                      "apply these from the box as an admin, then deploy again. "
+                      "Not applying:\n  " + "\n  ".join(iam))
     for a in sorted(set(allow_delete)):
         say(f"the plan deletes {a}, as --allow-delete allows")
     if check is not None:
@@ -619,8 +654,19 @@ def smoke(repo, hook, target, t, infra, sha, env):
     run([str(hook)], cwd=repo, env=hook_env(env, target, t, infra, sha))
 
 
-def deploy(repo, target, t, allow_delete, break_glass):
-    env = dict(os.environ, AWS_PROFILE=t["profile"])
+def deploy(repo, target, t, allow_delete, break_glass, amber_ci):
+    if amber_ci:
+        # The job's web identity, which any AWS SDK and the CLI read from the
+        # environment. A profile, inherited or the target's, would override it.
+        for var in AMBER_CI_ENV:
+            if not os.environ.get(var):
+                raise Refusal(f"--amber-ci: {var} is not set; run it as a step of an "
+                              "amber-ci deploy job (a job with a `deploy` table)")
+        env = {k: v for k, v in os.environ.items() if k != "AWS_PROFILE"}
+        who = f"role {os.environ['AWS_ROLE_ARN']}"
+    else:
+        env = dict(os.environ, AWS_PROFILE=t["profile"])
+        who = f"profile {t['profile']}"
     # An inherited export never reaches terraform or a hook: a stale one must
     # not carry a normal deploy past the wrapper's origin/main check.
     env.pop(BREAK_GLASS_ENV, None)
@@ -629,8 +675,8 @@ def deploy(repo, target, t, allow_delete, break_glass):
     check = hook_path(repo, t, "plan_check")
     prebuild = hook_path(repo, t, "prebuild")
     smoke_hook = hook_path(repo, t, "smoke")
-    check_account(t, env)
-    sha = check_tree(repo, break_glass)
+    check_account(t, env, who)
+    sha = check_tree(repo, break_glass, amber_ci)
     say(f"deploying {sha} to {target} (account {t['account']})")
     repo_env = hook_env(env, target, t, infra, sha)
     tf_env = dict(env, **(plan_env(repo, env_hook, repo_env) if env_hook else {}))
@@ -648,7 +694,7 @@ def deploy(repo, target, t, allow_delete, break_glass):
         zips = {}
     with tempfile.TemporaryDirectory(prefix="deploy-lambda-") as work:
         plan_and_apply(repo, infra, t, zips, sha, tf_env, check, repo_env, work,
-                       allow_delete)
+                       allow_delete, amber_ci)
     aliased = check_deployed(infra, t, zips, sha, env)
     smoke(repo, smoke_hook, target, t, infra, sha, env)
     say(f"{sha} is live on {target}")
@@ -676,9 +722,17 @@ def parse_args(argv):
                         "outage of amber-git, amber-ci or ChirpAuth stops a fix "
                         "landing; every other check stays (amber-git-service "
                         "docs/break-glass.md)")
+    p.add_argument("--amber-ci", action="store_true",
+                   help="run as a step of an amber-ci deploy job: credentials from the "
+                        "job's web identity, not the target's profile; no origin/main "
+                        "check; refuse a plan that changes IAM (shared-terraform#30)")
     args = p.parse_args(argv)
     if not all(args.allow_delete):
         p.error("--allow-delete needs a resource address")
+    if args.amber_ci and args.break_glass:
+        # Break-glass is the box's way past an outage; amber-ci being up is
+        # what runs a deploy job at all.
+        p.error("--amber-ci and --break-glass don't go together")
     return args
 
 
@@ -690,7 +744,7 @@ def main(argv):
         if os.environ.get(PINNED_ENV) != engine:
             return hand_off(repo, engine, argv)
         deploy(repo, args.target, target_of(doc, args.target), args.allow_delete,
-               args.break_glass)
+               args.break_glass, args.amber_ci)
         return 0
     except Refusal as e:
         print(f"deploy-lambda: refusing: {e}", file=sys.stderr)
